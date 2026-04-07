@@ -1,137 +1,269 @@
 //@version=6
-strategy("Fib Retrace Entry Strategy", overlay=true,
-         default_qty_type=strategy.percent_of_equity,
-         default_qty_value=10,
-         commission_type=strategy.commission.percent,
-         commission_value=0.05)
+strategy("PH/PL Auto Fib Displacement Entry v6", overlay=true, pyramiding=0, calc_on_every_tick=true, initial_capital=10000)
 
-// ─────────────────────────────────────────────
-//  INPUTS
-// ─────────────────────────────────────────────
-pivotLen  = input.int(10,    "Pivot Lookback",         minval=3, maxval=50)
-minExpStr = input.string("0.50", "Min Expansion Required", options=["0.20", "0.50", "0.70", "1.00"])
-entryStr  = input.string("0.10", "Retrace Entry Level",    options=["0.15", "0.10", "0.05", "0.025"])
-showLevels = input.bool(true, "Show Fib Levels")
+//=========================================================
+// INPUTS
+//=========================================================
+leftBars         = input.int(5, "Pivot Left", minval=1)
+rightBars        = input.int(5, "Pivot Right", minval=1)
 
-// ─────────────────────────────────────────────
-//  PARSE INPUTS → RATIOS
-// ─────────────────────────────────────────────
-minExp = minExpStr == "0.20" ? 0.20 :
-         minExpStr == "0.50" ? 0.50 :
-         minExpStr == "0.70" ? 0.70 : 1.00
+showPHPL         = input.bool(true, "Show PH / PL")
+showFibLines     = input.bool(true, "Show Fib Levels")
+showSignals      = input.bool(true, "Show Signals")
+oneTradePerSwing = input.bool(true, "One Trade Per Swing")
 
-entryR = entryStr == "0.15" ? 0.15 :
-         entryStr == "0.10" ? 0.10 :
-         entryStr == "0.05" ? 0.05 : 0.025
+entryLevelInp    = input.string("0.025", "Entry Level", options=["0.15", "0.10", "0.05", "0.025"])
+tpMode           = input.string("Return to 1", "Take Profit Mode", options=["Return to 0.20", "Return to 1", "RR Multiple"])
+rrMultiple       = input.float(2.0, "RR Multiple", step=0.1)
 
-// SL = next lower fib level below entry
-slR = entryR == 0.15 ? 0.10 :
-      entryR == 0.10 ? 0.05 :
-      entryR == 0.05 ? 0.025 : 0.0
+useCloseForBreak = input.bool(true, "Break / Reach By Close")
+minExpansionInp  = input.string("0.70", "Minimum Expansion Before Retrace", options=["0.20", "0.50", "0.70", "1.00"])
 
-// ─────────────────────────────────────────────
-//  PIVOT DETECTION  (ta.pivothigh/low return the
-//  pivot value pivotLen bars BACK)
-// ─────────────────────────────────────────────
-var float pivHigh = na
-var float pivLow  = na
+//=========================================================
+// PIVOTS
+//=========================================================
+ph = ta.pivothigh(high, leftBars, rightBars)
+pl = ta.pivotlow(low, leftBars, rightBars)
 
-phDetected = ta.pivothigh(high, pivotLen, pivotLen)
-plDetected = ta.pivotlow (low,  pivotLen, pivotLen)
+phBar = bar_index - rightBars
+plBar = bar_index - rightBars
 
-if not na(phDetected)
-    pivHigh := phDetected
-if not na(plDetected)
-    pivLow  := plDetected
+if showPHPL and not na(ph)
+    label.new(phBar, ph, "PH", style=label.style_label_down, color=color.red, textcolor=color.white)
 
-// Mark pivot bar visually
-plotshape(not na(phDetected), "Pivot High", shape.circle, location.abovebar, color.blue,  size=size.tiny)
-plotshape(not na(plDetected), "Pivot Low",  shape.circle, location.belowbar, color.blue,  size=size.tiny)
+if showPHPL and not na(pl)
+    label.new(plBar, pl, "PL", style=label.style_label_up, color=color.green, textcolor=color.white)
 
-// ─────────────────────────────────────────────
-//  FIBONACCI LEVELS
-// ─────────────────────────────────────────────
-validFib = not na(pivHigh) and not na(pivLow) and pivHigh > pivLow
+//=========================================================
+// STORE LAST CONFIRMED PIVOTS
+//=========================================================
+var float lastPH = na
+var int   lastPHBar = na
+var float lastPL = na
+var int   lastPLBar = na
 
-fibLvl(r) => validFib ? pivLow + (pivHigh - pivLow) * r : na
+if not na(ph)
+    lastPH := ph
+    lastPHBar := phBar
 
-fib000  = fibLvl(0.0)     // Pivot Low  (0%)
-fib025  = fibLvl(0.025)
-fib050  = fibLvl(0.05)
-fib010  = fibLvl(0.10)
-fib015  = fibLvl(0.15)
-fib020  = fibLvl(0.20)
-fib050r = fibLvl(0.50)
-fib070  = fibLvl(0.70)
-fib100  = fibLvl(1.00)    // Pivot High (100%)
+if not na(pl)
+    lastPL := pl
+    lastPLBar := plBar
 
-fibEntry = fibLvl(entryR)
-fibExp   = fibLvl(minExp)
-fibSL    = fibLvl(slR)
+//=========================================================
+// ACTIVE SWING
+// bullish fib: 0 = PL, 1 = PH
+// bearish fib: 0 = PH, 1 = PL
+//=========================================================
+var float swing0 = na
+var float swing1 = na
+var int   swingDir = 0
+var int   swingId = 0
+var int   swingStartBar = na
+var int   swingEndBar = na
 
-// ─────────────────────────────────────────────
-//  STATE MACHINE
-//
-//  0 → Idle: waiting for price to enter low zone (close ≤ fib020)
-//  1 → In low zone: waiting for close to break ABOVE fib020
-//  2 → Broke 0.20: waiting for high to reach fibExp (expansion)
-//  3 → Hit expansion: waiting for low to touch fibEntry (retrace)
-// ─────────────────────────────────────────────
-var int state = 0
+newBullSwing = not na(lastPL) and not na(lastPH) and lastPLBar < lastPHBar
+newBearSwing = not na(lastPH) and not na(lastPL) and lastPHBar < lastPLBar
 
-// New pivot low → fresh fib setup, reset
-if not na(plDetected)
-    state := 0
+if newBullSwing and (na(swingEndBar) or lastPHBar > swingEndBar)
+    swing0 := lastPL
+    swing1 := lastPH
+    swingDir := 1
+    swingStartBar := lastPLBar
+    swingEndBar := lastPHBar
+    swingId += 1
 
-if validFib
-    switch state
-        0 =>
-            if close <= fib020
-                state := 1
+if newBearSwing and (na(swingEndBar) or lastPLBar > swingEndBar)
+    swing0 := lastPH
+    swing1 := lastPL
+    swingDir := -1
+    swingStartBar := lastPHBar
+    swingEndBar := lastPLBar
+    swingId += 1
 
-        1 =>
-            if close > fib020
-                state := 2
-            if close < pivLow   // price invalidated below PL
-                state := 0
+//=========================================================
+// FIB PRICES
+//=========================================================
+var float fibRange = na
+fibRange := na(swing0) or na(swing1) ? na : math.abs(swing1 - swing0)
 
-        2 =>
-            if high >= fibExp
-                state := 3
-            if close < fib020   // fell back under 0.20, reset
-                state := 0
+fibPrice(level) =>
+    na(fibRange) ? na : swing0 + (swing1 - swing0) * level
 
-        3 =>
-            if strategy.position_size == 0
-                if low <= fibEntry
-                    strategy.entry("Long", strategy.long)
-                    strategy.exit("Exit", "Long",
-                         stop  = fibSL,
-                         limit = fib100,
-                         comment = "SL:" + str.tostring(math.round(fibSL, 3)))
-                    state := 0
-            if close < pivLow   // invalidate
-                state := 0
+lvl0    = fibPrice(0.0)
+lvl0025 = fibPrice(0.025)
+lvl005  = fibPrice(0.05)
+lvl010  = fibPrice(0.10)
+lvl015  = fibPrice(0.15)
+lvl020  = fibPrice(0.20)
+lvl050  = fibPrice(0.50)
+lvl070  = fibPrice(0.70)
+lvl1    = fibPrice(1.0)
 
-// ─────────────────────────────────────────────
-//  PLOTS
-// ─────────────────────────────────────────────
-plot(showLevels ? fib000  : na, "0.0  (PL)",  color=color.new(color.red,   0),  linewidth=2)
-plot(showLevels ? fib025  : na, "0.025",       color=color.new(color.red,  30),  linewidth=1)
-plot(showLevels ? fib050  : na, "0.05",        color=color.new(color.red,  20),  linewidth=1)
-plot(showLevels ? fib010  : na, "0.10",        color=color.new(color.blue, 40),  linewidth=1)
-plot(showLevels ? fib015  : na, "0.15",        color=color.new(color.blue, 20),  linewidth=1)
-plot(showLevels ? fib020  : na, "0.20",        color=color.new(color.black, 0),  linewidth=2)
-plot(showLevels ? fib050r : na, "0.50",        color=color.new(color.red,  30),  linewidth=1)
-plot(showLevels ? fib070  : na, "0.70",        color=color.new(color.red,  10),  linewidth=1)
-plot(showLevels ? fib100  : na, "1.0  (PH)",  color=color.new(color.black, 0),  linewidth=2)
+//=========================================================
+// PLOTS
+//=========================================================
+plot(showFibLines ? lvl0    : na, "0",     color=color.black, linewidth=2)
+plot(showFibLines ? lvl0025 : na, "0.025", color=color.red, linewidth=1)
+plot(showFibLines ? lvl005  : na, "0.05",  color=color.blue, linewidth=1)
+plot(showFibLines ? lvl010  : na, "0.10",  color=color.blue, linewidth=1)
+plot(showFibLines ? lvl015  : na, "0.15",  color=color.blue, linewidth=1)
+plot(showFibLines ? lvl020  : na, "0.20",  color=color.black, linewidth=2)
+plot(showFibLines ? lvl050  : na, "0.50",  color=color.red, linewidth=2)
+plot(showFibLines ? lvl070  : na, "0.70",  color=color.red, linewidth=2)
+plot(showFibLines ? lvl1    : na, "1",     color=color.black, linewidth=2)
 
-// Background tint by state
-bgCol = state == 1 ? color.new(color.orange, 90) :
-        state == 2 ? color.new(color.yellow, 88) :
-        state == 3 ? color.new(color.lime,   85) : na
-bgcolor(bgCol, title="State Background")
+//=========================================================
+// ENTRY / STOP MAP
+//=========================================================
+float entryLevel = na
+float stopLevel  = na
 
-// Arrow when waiting for entry
-plotshape(state == 3, "Awaiting Entry", shape.triangleup,
-          location.belowbar, color.yellow, size=size.small)
+switch entryLevelInp
+    "0.15" =>
+        entryLevel := 0.15
+        stopLevel  := 0.10
+    "0.10" =>
+        entryLevel := 0.10
+        stopLevel  := 0.05
+    "0.05" =>
+        entryLevel := 0.05
+        stopLevel  := 0.025
+    =>
+        entryLevel := 0.025
+        stopLevel  := 0.0
+
+entryPrice = fibPrice(entryLevel)
+stopPrice  = fibPrice(stopLevel)
+
+//=========================================================
+// MINIMUM EXPANSION MAP
+//=========================================================
+float minExpansionLevel = na
+
+switch minExpansionInp
+    "0.20" =>
+        minExpansionLevel := 0.20
+    "0.50" =>
+        minExpansionLevel := 0.50
+    "0.70" =>
+        minExpansionLevel := 0.70
+    =>
+        minExpansionLevel := 1.00
+
+minExpansionPrice = fibPrice(minExpansionLevel)
+
+//=========================================================
+// STATE
+//=========================================================
+var bool broke020          = false
+var bool reachedExpansion  = false
+var bool tradedThisSwing   = false
+var int  activeSwingId     = na
+
+isNewSwing = ta.change(swingId) > 0
+
+if isNewSwing
+    broke020         := false
+    reachedExpansion := false
+    tradedThisSwing  := false
+    activeSwingId    := swingId
+
+//=========================================================
+// BREAK 0.20
+//=========================================================
+bullBreak020 = swingDir == 1 and not na(lvl020) and (useCloseForBreak ? close > lvl020 : high > lvl020)
+bearBreak020 = swingDir == -1 and not na(lvl020) and (useCloseForBreak ? close < lvl020 : low < lvl020)
+
+if bullBreak020
+    broke020 := true
+
+if bearBreak020
+    broke020 := true
+
+//=========================================================
+// REACH MINIMUM EXPANSION
+// Long: must reach higher level after break
+// Short: because fib goes downward from PH to PL, a deeper move means
+// moving farther toward 1.0, so we check below that level.
+//=========================================================
+bullReachedExpansion = swingDir == 1 and broke020 and not na(minExpansionPrice) and (useCloseForBreak ? close >= minExpansionPrice : high >= minExpansionPrice)
+bearReachedExpansion = swingDir == -1 and broke020 and not na(minExpansionPrice) and (useCloseForBreak ? close <= minExpansionPrice : low <= minExpansionPrice)
+
+if bullReachedExpansion
+    reachedExpansion := true
+
+if bearReachedExpansion
+    reachedExpansion := true
+
+//=========================================================
+// RETRACE ENTRY
+// Entry only after:
+// 1. 0.20 has been broken
+// 2. minimum expansion has been reached
+// 3. price retraces back to selected entry level
+//=========================================================
+longRetraceTouch = (
+    swingDir == 1 and
+    broke020 and
+    reachedExpansion and
+    not na(entryPrice) and
+    low <= entryPrice
+)
+
+shortRetraceTouch = (
+    swingDir == -1 and
+    broke020 and
+    reachedExpansion and
+    not na(entryPrice) and
+    high >= entryPrice
+)
+
+allowTrade = oneTradePerSwing ? not tradedThisSwing : true
+
+longSignal = (
+    allowTrade and
+    strategy.position_size == 0 and
+    longRetraceTouch
+)
+
+shortSignal = (
+    allowTrade and
+    strategy.position_size == 0 and
+    shortRetraceTouch
+)
+
+//=========================================================
+// TP / RISK
+//=========================================================
+longRisk  = entryPrice - stopPrice
+shortRisk = stopPrice - entryPrice
+
+longTP = tpMode == "Return to 0.20" ? lvl020 :
+         tpMode == "Return to 1"    ? lvl1 :
+         entryPrice + longRisk * rrMultiple
+
+shortTP = tpMode == "Return to 0.20" ? lvl020 :
+          tpMode == "Return to 1"    ? lvl1 :
+          entryPrice - shortRisk * rrMultiple
+
+//=========================================================
+// EXECUTION
+//=========================================================
+if longSignal and not na(longRisk) and longRisk > 0 and not na(longTP)
+    strategy.entry("Long", strategy.long)
+    strategy.exit("Long Exit", from_entry="Long", stop=stopPrice, limit=longTP)
+    tradedThisSwing := true
+
+if shortSignal and not na(shortRisk) and shortRisk > 0 and not na(shortTP)
+    strategy.entry("Short", strategy.short)
+    strategy.exit("Short Exit", from_entry="Short", stop=stopPrice, limit=shortTP)
+    tradedThisSwing := true
+
+//=========================================================
+// VISUALS
+//=========================================================
+plotshape(showSignals and longSignal, title="BUY", style=shape.triangleup, location=location.belowbar, color=color.lime, size=size.small, text="BUY")
+plotshape(showSignals and shortSignal, title="SELL", style=shape.triangledown, location=location.abovebar, color=color.red, size=size.small, text="SELL")
+
+bgcolor(swingDir == 1 ? color.new(color.green, 94) : swingDir == -1 ? color.new(color.red, 94) : na)
