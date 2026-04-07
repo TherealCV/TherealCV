@@ -1,0 +1,137 @@
+//@version=6
+strategy("Fib Retrace Entry Strategy", overlay=true,
+         default_qty_type=strategy.percent_of_equity,
+         default_qty_value=10,
+         commission_type=strategy.commission.percent,
+         commission_value=0.05)
+
+// ─────────────────────────────────────────────
+//  INPUTS
+// ─────────────────────────────────────────────
+pivotLen  = input.int(10,    "Pivot Lookback",         minval=3, maxval=50)
+minExpStr = input.string("0.50", "Min Expansion Required", options=["0.20", "0.50", "0.70", "1.00"])
+entryStr  = input.string("0.10", "Retrace Entry Level",    options=["0.15", "0.10", "0.05", "0.025"])
+showLevels = input.bool(true, "Show Fib Levels")
+
+// ─────────────────────────────────────────────
+//  PARSE INPUTS → RATIOS
+// ─────────────────────────────────────────────
+minExp = minExpStr == "0.20" ? 0.20 :
+         minExpStr == "0.50" ? 0.50 :
+         minExpStr == "0.70" ? 0.70 : 1.00
+
+entryR = entryStr == "0.15" ? 0.15 :
+         entryStr == "0.10" ? 0.10 :
+         entryStr == "0.05" ? 0.05 : 0.025
+
+// SL = next lower fib level below entry
+slR = entryR == 0.15 ? 0.10 :
+      entryR == 0.10 ? 0.05 :
+      entryR == 0.05 ? 0.025 : 0.0
+
+// ─────────────────────────────────────────────
+//  PIVOT DETECTION  (ta.pivothigh/low return the
+//  pivot value pivotLen bars BACK)
+// ─────────────────────────────────────────────
+var float pivHigh = na
+var float pivLow  = na
+
+phDetected = ta.pivothigh(high, pivotLen, pivotLen)
+plDetected = ta.pivotlow (low,  pivotLen, pivotLen)
+
+if not na(phDetected)
+    pivHigh := phDetected
+if not na(plDetected)
+    pivLow  := plDetected
+
+// Mark pivot bar visually
+plotshape(not na(phDetected), "Pivot High", shape.circle, location.abovebar, color.blue,  size=size.tiny)
+plotshape(not na(plDetected), "Pivot Low",  shape.circle, location.belowbar, color.blue,  size=size.tiny)
+
+// ─────────────────────────────────────────────
+//  FIBONACCI LEVELS
+// ─────────────────────────────────────────────
+validFib = not na(pivHigh) and not na(pivLow) and pivHigh > pivLow
+
+fibLvl(r) => validFib ? pivLow + (pivHigh - pivLow) * r : na
+
+fib000  = fibLvl(0.0)     // Pivot Low  (0%)
+fib025  = fibLvl(0.025)
+fib050  = fibLvl(0.05)
+fib010  = fibLvl(0.10)
+fib015  = fibLvl(0.15)
+fib020  = fibLvl(0.20)
+fib050r = fibLvl(0.50)
+fib070  = fibLvl(0.70)
+fib100  = fibLvl(1.00)    // Pivot High (100%)
+
+fibEntry = fibLvl(entryR)
+fibExp   = fibLvl(minExp)
+fibSL    = fibLvl(slR)
+
+// ─────────────────────────────────────────────
+//  STATE MACHINE
+//
+//  0 → Idle: waiting for price to enter low zone (close ≤ fib020)
+//  1 → In low zone: waiting for close to break ABOVE fib020
+//  2 → Broke 0.20: waiting for high to reach fibExp (expansion)
+//  3 → Hit expansion: waiting for low to touch fibEntry (retrace)
+// ─────────────────────────────────────────────
+var int state = 0
+
+// New pivot low → fresh fib setup, reset
+if not na(plDetected)
+    state := 0
+
+if validFib
+    switch state
+        0 =>
+            if close <= fib020
+                state := 1
+
+        1 =>
+            if close > fib020
+                state := 2
+            if close < pivLow   // price invalidated below PL
+                state := 0
+
+        2 =>
+            if high >= fibExp
+                state := 3
+            if close < fib020   // fell back under 0.20, reset
+                state := 0
+
+        3 =>
+            if strategy.position_size == 0
+                if low <= fibEntry
+                    strategy.entry("Long", strategy.long)
+                    strategy.exit("Exit", "Long",
+                         stop  = fibSL,
+                         limit = fib100,
+                         comment = "SL:" + str.tostring(math.round(fibSL, 3)))
+                    state := 0
+            if close < pivLow   // invalidate
+                state := 0
+
+// ─────────────────────────────────────────────
+//  PLOTS
+// ─────────────────────────────────────────────
+plot(showLevels ? fib000  : na, "0.0  (PL)",  color=color.new(color.red,   0),  linewidth=2)
+plot(showLevels ? fib025  : na, "0.025",       color=color.new(color.red,  30),  linewidth=1)
+plot(showLevels ? fib050  : na, "0.05",        color=color.new(color.red,  20),  linewidth=1)
+plot(showLevels ? fib010  : na, "0.10",        color=color.new(color.blue, 40),  linewidth=1)
+plot(showLevels ? fib015  : na, "0.15",        color=color.new(color.blue, 20),  linewidth=1)
+plot(showLevels ? fib020  : na, "0.20",        color=color.new(color.black, 0),  linewidth=2)
+plot(showLevels ? fib050r : na, "0.50",        color=color.new(color.red,  30),  linewidth=1)
+plot(showLevels ? fib070  : na, "0.70",        color=color.new(color.red,  10),  linewidth=1)
+plot(showLevels ? fib100  : na, "1.0  (PH)",  color=color.new(color.black, 0),  linewidth=2)
+
+// Background tint by state
+bgCol = state == 1 ? color.new(color.orange, 90) :
+        state == 2 ? color.new(color.yellow, 88) :
+        state == 3 ? color.new(color.lime,   85) : na
+bgcolor(bgCol, title="State Background")
+
+// Arrow when waiting for entry
+plotshape(state == 3, "Awaiting Entry", shape.triangleup,
+          location.belowbar, color.yellow, size=size.small)
