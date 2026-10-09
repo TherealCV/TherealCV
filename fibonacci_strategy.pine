@@ -19,6 +19,10 @@ rrMultiple       = input.float(2.0, "RR Multiple", step=0.1)
 useCloseForBreak = input.bool(true, "Break / Reach By Close")
 minExpansionInp  = input.string("0.70", "Minimum Expansion Before Retrace", options=["0.20", "0.50", "0.70", "1.00"])
 
+tgEnable         = input.bool(false, "Enable Telegram Alerts", group="Telegram")
+tgChatId         = input.string("", "Telegram Chat ID", group="Telegram", tooltip="Your chat, group or channel ID (e.g. 123456789 or -100123456789). Create the alert with 'alert() function calls only' and set the webhook URL to https://api.telegram.org/bot<YOUR_BOT_TOKEN>/sendMessage")
+tgNotifyExits    = input.bool(true, "Notify On Exits", group="Telegram")
+
 //=========================================================
 // PIVOTS
 //=========================================================
@@ -259,6 +263,34 @@ if shortSignal and not na(shortRisk) and shortRisk > 0 and not na(shortTP)
     strategy.entry("Short", strategy.short)
     strategy.exit("Short Exit", from_entry="Short", stop=stopPrice, limit=shortTP)
     tradedThisSwing := true
+
+//=========================================================
+// TELEGRAM ALERTS
+// The alert message is a JSON body for the Telegram Bot API sendMessage
+// endpoint, so the TradingView webhook can post straight to Telegram.
+//=========================================================
+fmtPrice(p) =>
+    str.tostring(p, format.mintick)
+
+tgPayload(txt) =>
+    '{"chat_id":"' + tgChatId + '","text":"' + txt + '"}'
+
+tgReady     = tgEnable and str.length(tgChatId) > 0
+tradeClosed = ta.change(strategy.closedtrades) > 0
+
+if tgReady and longSignal and not na(longRisk) and longRisk > 0 and not na(longTP)
+    msg = "BUY " + syminfo.ticker + " (" + timeframe.period + ")\\nEntry: " + fmtPrice(entryPrice) + "\\nStop: " + fmtPrice(stopPrice) + "\\nTP: " + fmtPrice(longTP)
+    alert(tgPayload(msg), alert.freq_once_per_bar)
+
+if tgReady and shortSignal and not na(shortRisk) and shortRisk > 0 and not na(shortTP)
+    msg = "SELL " + syminfo.ticker + " (" + timeframe.period + ")\\nEntry: " + fmtPrice(entryPrice) + "\\nStop: " + fmtPrice(stopPrice) + "\\nTP: " + fmtPrice(shortTP)
+    alert(tgPayload(msg), alert.freq_once_per_bar)
+
+if tgReady and tgNotifyExits and tradeClosed
+    t   = strategy.closedtrades - 1
+    pnl = strategy.closedtrades.profit(t)
+    msg = "EXIT " + syminfo.ticker + " (" + timeframe.period + ")\\n" + strategy.closedtrades.exit_id(t) + " @ " + fmtPrice(strategy.closedtrades.exit_price(t)) + "\\nP/L: " + str.tostring(pnl, "#.##") + " " + strategy.account_currency
+    alert(tgPayload(msg), alert.freq_once_per_bar)
 
 //=========================================================
 // VISUALS
